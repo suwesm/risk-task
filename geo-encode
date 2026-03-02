@@ -1,0 +1,613 @@
+/*
+Optimized Geocode Script with Auto-Detection
+- Auto-detects Address columns
+- Auto-processes new rows
+- Minimal user interaction
+- Keeps cache system intact
+*/
+
+// ========== CONFIGURATION ==========
+var CONFIG = {
+  SHEET_NAME: 'hub', // Ganti dengan nama sheet Anda
+  ADDRESS_COLUMNS: {
+    'Address Province': 'Province LatLon',
+    'Address HUB': 'HUB LatLon'
+  },
+  COUNTRY: 'Indonesia',
+  BATCH_SIZE: 1000,
+  PAUSE_MS: 500,
+  CHECK_INTERVAL_MINUTES: 1
+};
+
+// ========== MENU ==========
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('🌍 Auto Geocode')
+    .addItem('✅ Start Auto Geocode', 'startAutoGeocodeSimple')
+    .addItem('⏸️ Pause', 'pauseAutoGeocode')
+    .addItem('▶️ Resume', 'resumeAutoGeocode')
+    .addItem('🛑 Stop', 'stopAutoGeocode')
+    .addSeparator()
+    .addItem('📊 Dashboard', 'showDashboard')
+    .addItem('🔄 Process Now', 'processNow')
+    .addItem('📋 Cache Stats', 'showCacheStats')
+    .addToUi();
+}
+
+// ========== SIMPLIFIED START ==========
+function startAutoGeocodeSimple() {
+  var ui = SpreadsheetApp.getUi();
+  
+  // Simple confirmation
+  var response = ui.alert(
+    '🚀 Start Auto Geocode?',
+    'Script akan:\n' +
+    '• Otomatis detect kolom "Address Province" & "Address HUB"\n' +
+    '• Geocode data yang belum diproses\n' +
+    '• Monitoring data baru setiap menit\n' +
+    '• Menyimpan hasil ke cache\n\n' +
+    'Lanjutkan?',
+    ui.ButtonSet.YES_NO
+  );
+  
+  if (response !== ui.Button.YES) return;
+  
+  try {
+    // Initialize
+    initializeAutoGeocode();
+    
+    // Process immediately
+    processGeocodeBatchAuto();
+    
+    ui.alert('✅ Started!', 
+      'Auto Geocode aktif!\n\n' +
+      'Cek progress di menu: 🌍 Auto Geocode → 📊 Dashboard',
+      ui.ButtonSet.OK
+    );
+  } catch (e) {
+    ui.alert('❌ Error', 'Failed to start: ' + e.message, ui.ButtonSet.OK);
+    logError('startAutoGeocodeSimple', e);
+  }
+}
+
+// ========== INITIALIZATION ==========
+function initializeAutoGeocode() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName(CONFIG.SHEET_NAME);
+  
+  if (!sheet) {
+    throw new Error('Sheet "' + CONFIG.SHEET_NAME + '" not found!');
+  }
+  
+  // Get headers
+  var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  
+  // Find column indices
+  var colMap = {};
+  for (var addrCol in CONFIG.ADDRESS_COLUMNS) {
+    var resultCol = CONFIG.ADDRESS_COLUMNS[addrCol];
+    
+    var addrIdx = headers.indexOf(addrCol);
+    var resultIdx = headers.indexOf(resultCol);
+    
+    if (addrIdx === -1) {
+      throw new Error('Column "' + addrCol + '" not found!');
+    }
+    if (resultIdx === -1) {
+      throw new Error('Column "' + resultCol + '" not found!');
+    }
+    
+    colMap[addrCol] = {
+      addressCol: addrIdx + 1,
+      resultCol: resultIdx + 1
+    };
+  }
+  
+  // Save configuration
+  var config = {
+    sheetName: CONFIG.SHEET_NAME,
+    columnMap: colMap,
+    country: CONFIG.COUNTRY,
+    batchSize: CONFIG.BATCH_SIZE,
+    pauseMs: CONFIG.PAUSE_MS,
+    lastProcessedRow: 1, // Start from row 2 (after header)
+    enabled: true,
+    lastCheck: new Date().toISOString()
+  };
+  
+  PropertiesService.getScriptProperties().setProperty('auto_geocode_config', JSON.stringify(config));
+  
+  // Setup triggers
+  setupTriggers();
+  
+  // Initialize cache if not exists
+  ensureCacheSheet();
+  
+  log('Initialized auto geocode', 'success');
+}
+
+// ========== TRIGGER MANAGEMENT ==========
+function setupTriggers() {
+  // Remove existing triggers
+  var triggers = ScriptApp.getProjectTriggers();
+  triggers.forEach(function(t) {
+    if (t.getHandlerFunction() === 'processGeocodeBatchAuto' || 
+        t.getHandlerFunction() === 'checkForNewRowsAuto') {
+      ScriptApp.deleteTrigger(t);
+    }
+  });
+  
+  // Create new triggers
+  ScriptApp.newTrigger('processGeocodeBatchAuto')
+    .timeBased()
+    .everyMinutes(CONFIG.CHECK_INTERVAL_MINUTES)
+    .create();
+    
+  ScriptApp.newTrigger('checkForNewRowsAuto')
+    .timeBased()
+    .everyMinutes(CONFIG.CHECK_INTERVAL_MINUTES)
+    .create();
+    
+  log('Triggers setup complete', 'info');
+}
+
+function removeTriggers() {
+  var triggers = ScriptApp.getProjectTriggers();
+  triggers.forEach(function(t) {
+    if (t.getHandlerFunction() === 'processGeocodeBatchAuto' || 
+        t.getHandlerFunction() === 'checkForNewRowsAuto') {
+      ScriptApp.deleteTrigger(t);
+    }
+  });
+  log('Triggers removed', 'warning');
+}
+
+// ========== AUTO PROCESSING ==========
+function processGeocodeBatchAuto() {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) {
+    log('Process skipped - lock busy', 'warning');
+    return;
+  }
+  
+  try {
+    var prop = PropertiesService.getScriptProperties();
+    var configStr = prop.getProperty('auto_geocode_config');
+    
+    if (!configStr) {
+      log('No config found', 'warning');
+      return;
+    }
+    
+    var config = JSON.parse(configStr);
+    
+    if (!config.enabled) {
+      log('Auto geocode is paused', 'info');
+      return;
+    }
+    
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sheet = ss.getSheetByName(config.sheetName);
+    
+    if (!sheet) {
+      log('Sheet not found', 'error');
+      return;
+    }
+    
+    var lastRow = sheet.getLastRow();
+    var startRow = Math.max(2, config.lastProcessedRow + 1); // Start after last processed
+    
+    if (startRow > lastRow) {
+      log('No new rows to process', 'info');
+      return;
+    }
+    
+    // Load cache
+    var cache = loadCache();
+    var cacheUpdated = false;
+    var processedCount = 0;
+    
+    // Process each address column
+    for (var addrColName in config.columnMap) {
+      var cols = config.columnMap[addrColName];
+      var addrCol = cols.addressCol;
+      var resultCol = cols.resultCol;
+      
+      // Get data
+      var numRows = Math.min(config.batchSize, lastRow - startRow + 1);
+      var addresses = sheet.getRange(startRow, addrCol, numRows, 1).getValues();
+      var results = sheet.getRange(startRow, resultCol, numRows, 1).getValues();
+      
+      // Process each row
+      for (var i = 0; i < addresses.length; i++) {
+        var address = String(addresses[i][0] || '').trim();
+        var currentResult = String(results[i][0] || '').trim();
+        
+        // Skip if empty or already processed
+        if (!address || address === '-' || currentResult !== '') {
+          continue;
+        }
+        
+        // Check cache
+        var cacheKey = (address + '||' + config.country).toLowerCase();
+        
+        if (cache[cacheKey]) {
+          // Use cached result
+          sheet.getRange(startRow + i, resultCol).setValue(cache[cacheKey]);
+          processedCount++;
+          continue;
+        }
+        
+        // Geocode
+        try {
+          var query = address + (config.country ? ', ' + config.country : '');
+          var response = Maps.newGeocoder().geocode(query);
+          
+          if (response && response.results && response.results.length > 0) {
+            var location = response.results[0].geometry.location;
+            var latlon = location.lat + ', ' + location.lng;
+            
+            // Write result
+            sheet.getRange(startRow + i, resultCol).setValue(latlon);
+            
+            // Update cache
+            cache[cacheKey] = latlon;
+            saveCacheEntry(cacheKey, address, config.country, latlon);
+            cacheUpdated = true;
+            processedCount++;
+            
+          } else {
+            sheet.getRange(startRow + i, resultCol).setValue('NOT_FOUND');
+            cache[cacheKey] = 'NOT_FOUND';
+            saveCacheEntry(cacheKey, address, config.country, 'NOT_FOUND');
+            cacheUpdated = true;
+          }
+          
+          // Pause to avoid rate limits
+          Utilities.sleep(config.pauseMs);
+          
+        } catch (e) {
+          var errorMsg = 'ERROR: ' + e.message;
+          sheet.getRange(startRow + i, resultCol).setValue(errorMsg);
+          cache[cacheKey] = errorMsg;
+          saveCacheEntry(cacheKey, address, config.country, errorMsg);
+          cacheUpdated = true;
+          
+          // Check for quota errors
+          if (errorMsg.toLowerCase().indexOf('quota') !== -1 || 
+              errorMsg.toLowerCase().indexOf('exceeded') !== -1) {
+            log('Quota exceeded - pausing', 'error');
+            pauseAutoGeocode();
+            return;
+          }
+        }
+      }
+    }
+    
+    // Update last processed row
+    config.lastProcessedRow = startRow + numRows - 1;
+    config.lastCheck = new Date().toISOString();
+    prop.setProperty('auto_geocode_config', JSON.stringify(config));
+    
+    if (processedCount > 0) {
+      log('Processed ' + processedCount + ' addresses', 'success');
+    }
+    
+  } catch (e) {
+    logError('processGeocodeBatchAuto', e);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// ========== NEW ROWS DETECTION ==========
+function checkForNewRowsAuto() {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return;
+  
+  try {
+    var prop = PropertiesService.getScriptProperties();
+    var configStr = prop.getProperty('auto_geocode_config');
+    
+    if (!configStr) return;
+    
+    var config = JSON.parse(configStr);
+    
+    if (!config.enabled) return;
+    
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sheet = ss.getSheetByName(config.sheetName);
+    
+    if (!sheet) return;
+    
+    var lastRow = sheet.getLastRow();
+    
+    // Check if there are new rows
+    if (lastRow > config.lastProcessedRow) {
+      var newRowCount = lastRow - config.lastProcessedRow;
+      log('Detected ' + newRowCount + ' new rows', 'info');
+      
+      // Trigger immediate processing
+      processGeocodeBatchAuto();
+    }
+    
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// ========== CACHE MANAGEMENT ==========
+function ensureCacheSheet() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var cacheSheet = ss.getSheetByName('_geocode_cache');
+  
+  if (!cacheSheet) {
+    cacheSheet = ss.insertSheet('_geocode_cache');
+    cacheSheet.appendRow(['key', 'address', 'country', 'result', 'timestamp']);
+    cacheSheet.hideSheet();
+  }
+  
+  return cacheSheet;
+}
+
+function loadCache() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var cacheSheet = ss.getSheetByName('_geocode_cache');
+  
+  if (!cacheSheet) {
+    return {};
+  }
+  
+  var data = cacheSheet.getDataRange().getValues();
+  var cache = {};
+  
+  for (var i = 1; i < data.length; i++) {
+    var key = String(data[i][0]);
+    var result = String(data[i][3]);
+    cache[key] = result;
+  }
+  
+  return cache;
+}
+
+function saveCacheEntry(key, address, country, result) {
+  var cacheSheet = ensureCacheSheet();
+  cacheSheet.appendRow([key, address, country, result, new Date()]);
+}
+
+function clearOldCache() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var cacheSheet = ss.getSheetByName('_geocode_cache');
+  
+  if (!cacheSheet) return 'No cache found';
+  
+  var data = cacheSheet.getDataRange().getValues();
+  if (data.length <= 1) return 'Cache is empty';
+  
+  var thirtyDaysAgo = new Date();
+  thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+  
+  var rowsToDelete = [];
+  for (var i = data.length - 1; i >= 1; i--) {
+    var timestamp = new Date(data[i][4]);
+    if (timestamp < thirtyDaysAgo) {
+      rowsToDelete.push(i + 1);
+    }
+  }
+  
+  rowsToDelete.sort(function(a, b) { return b - a; });
+  rowsToDelete.forEach(function(row) {
+    cacheSheet.deleteRow(row);
+  });
+  
+  log('Cleared ' + rowsToDelete.length + ' old cache entries', 'success');
+  return 'Cleared ' + rowsToDelete.length + ' entries';
+}
+
+// ========== CONTROL FUNCTIONS ==========
+function pauseAutoGeocode() {
+  var prop = PropertiesService.getScriptProperties();
+  var configStr = prop.getProperty('auto_geocode_config');
+  
+  if (configStr) {
+    var config = JSON.parse(configStr);
+    config.enabled = false;
+    prop.setProperty('auto_geocode_config', JSON.stringify(config));
+  }
+  
+  log('Auto geocode paused', 'warning');
+  SpreadsheetApp.getUi().alert('⏸️ Paused', 'Auto geocode is now paused.', SpreadsheetApp.getUi().ButtonSet.OK);
+}
+
+function resumeAutoGeocode() {
+  var prop = PropertiesService.getScriptProperties();
+  var configStr = prop.getProperty('auto_geocode_config');
+  
+  if (configStr) {
+    var config = JSON.parse(configStr);
+    config.enabled = true;
+    prop.setProperty('auto_geocode_config', JSON.stringify(config));
+    
+    // Ensure triggers exist
+    setupTriggers();
+  }
+  
+  log('Auto geocode resumed', 'success');
+  SpreadsheetApp.getUi().alert('▶️ Resumed', 'Auto geocode is now active.', SpreadsheetApp.getUi().ButtonSet.OK);
+}
+
+function stopAutoGeocode() {
+  var ui = SpreadsheetApp.getUi();
+  var response = ui.alert(
+    '🛑 Stop Auto Geocode?',
+    'This will stop all automatic processing.\nYou can restart anytime.',
+    ui.ButtonSet.YES_NO
+  );
+  
+  if (response !== ui.Button.YES) return;
+  
+  // Remove triggers
+  removeTriggers();
+  
+  // Clear config
+  PropertiesService.getScriptProperties().deleteProperty('auto_geocode_config');
+  
+  log('Auto geocode stopped', 'warning');
+  ui.alert('🛑 Stopped', 'Auto geocode has been stopped.', ui.ButtonSet.OK);
+}
+
+function processNow() {
+  var ui = SpreadsheetApp.getUi();
+  ui.alert('⚡ Processing...', 'Starting manual process...', ui.ButtonSet.OK);
+  
+  processGeocodeBatchAuto();
+  
+  ui.alert('✅ Done', 'Manual process completed.', ui.ButtonSet.OK);
+}
+
+// ========== LOGGING ==========
+function log(message, type) {
+  type = type || 'info';
+  
+  var logs = getLogs();
+  logs.push({
+    time: new Date().toLocaleTimeString(),
+    message: message,
+    type: type
+  });
+  
+  // Keep only last 50 logs
+  if (logs.length > 50) {
+    logs = logs.slice(-50);
+  }
+  
+  PropertiesService.getScriptProperties().setProperty('geocode_logs', JSON.stringify(logs));
+  
+  // Also log to console
+  console.log('[' + type.toUpperCase() + '] ' + message);
+}
+
+function logError(functionName, error) {
+  log(functionName + ' error: ' + error.message, 'error');
+  console.error(functionName, error);
+}
+
+function getLogs() {
+  var prop = PropertiesService.getScriptProperties().getProperty('geocode_logs');
+  if (!prop) return [];
+  
+  try {
+    return JSON.parse(prop);
+  } catch (e) {
+    return [];
+  }
+}
+
+// ========== DASHBOARD ==========
+function showDashboard() {
+  var config = getConfig();
+  var logs = getLogs().slice(-10).reverse();
+  var cacheStats = getCacheStatsSimple();
+  
+  var message = '📊 AUTO GEOCODE STATUS\n\n';
+  
+  if (config) {
+    message += '✅ Status: ' + (config.enabled ? 'ACTIVE' : 'PAUSED') + '\n';
+    message += '📄 Sheet: ' + config.sheetName + '\n';
+    message += '📍 Columns: ' + Object.keys(config.columnMap).length + ' address columns\n';
+    message += '📊 Last Row: ' + config.lastProcessedRow + '\n';
+    message += '🕐 Last Check: ' + new Date(config.lastCheck).toLocaleTimeString() + '\n\n';
+  } else {
+    message += '❌ Status: NOT CONFIGURED\n\n';
+  }
+  
+  message += '💾 CACHE STATS\n';
+  message += '• Total: ' + cacheStats.total + '\n';
+  message += '• Success Rate: ' + cacheStats.successRate + '%\n\n';
+  
+  message += '📋 RECENT LOGS\n';
+  logs.forEach(function(log) {
+    message += '• [' + log.time + '] ' + log.message + '\n';
+  });
+  
+  SpreadsheetApp.getUi().alert('📊 Dashboard', message, SpreadsheetApp.getUi().ButtonSet.OK);
+}
+
+function getConfig() {
+  var configStr = PropertiesService.getScriptProperties().getProperty('auto_geocode_config');
+  if (!configStr) return null;
+  
+  try {
+    return JSON.parse(configStr);
+  } catch (e) {
+    return null;
+  }
+}
+
+function getCacheStatsSimple() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var cacheSheet = ss.getSheetByName('_geocode_cache');
+  
+  if (!cacheSheet) {
+    return { total: 0, successRate: 0 };
+  }
+  
+  var data = cacheSheet.getDataRange().getValues();
+  if (data.length <= 1) {
+    return { total: 0, successRate: 0 };
+  }
+  
+  var total = data.length - 1;
+  var success = 0;
+  
+  for (var i = 1; i < data.length; i++) {
+    var result = String(data[i][3]);
+    if (result.includes(',')) success++;
+  }
+  
+  return {
+    total: total,
+    successRate: total > 0 ? Math.round((success / total) * 100) : 0
+  };
+}
+
+function showCacheStats() {
+  var stats = getCacheStatsSimple();
+  var ui = SpreadsheetApp.getUi();
+  
+  ui.alert(
+    '📋 Cache Statistics',
+    'Total Entries: ' + stats.total + '\n' +
+    'Success Rate: ' + stats.successRate + '%',
+    ui.ButtonSet.OK
+  );
+}
+
+// ========== CUSTOM FUNCTION ==========
+function GET_GEOCODE_FROM_CACHE(address, country) {
+  if (Array.isArray(address)) {
+    return address.map(function(row) {
+      return row.map(function(cell) {
+        return GET_GEOCODE_FROM_CACHE(cell, country);
+      });
+    });
+  }
+  
+  if (!address) return '';
+  
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var cacheSheet = ss.getSheetByName('_geocode_cache');
+  
+  if (!cacheSheet) return 'NO_CACHE';
+  
+  var key = (String(address).trim() + '||' + String(country || '').trim()).toLowerCase();
+  var data = cacheSheet.getDataRange().getValues();
+  
+  for (var i = 1; i < data.length; i++) {
+    if (String(data[i][0]) === key) {
+      return data[i][3];
+    }
+  }
+  
+  return 'PENDING';
+}
